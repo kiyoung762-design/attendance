@@ -651,7 +651,8 @@
     const done = !!(rec && rec.in && rec.out);
     const openOuting = info.openOuting;
     const payTxt = emp.payType === 'monthly' ? '월급 ' + won(emp.monthlySalary) : '시급 ' + won(emp.hourlyRate);
-    const schedLine = `소정 ${emp.workStart}–${emp.workEnd} · 휴게 ${emp.breakMinutes || 0}분 · ${workDaysLabel(emp)}<span style="white-space:nowrap"> · ${payTxt}</span>`;
+    const schedParts = [`소정 ${emp.workStart}–${emp.workEnd}`, `휴게 ${emp.breakMinutes || 0}분`, workDaysLabel(emp), payTxt];
+    const schedLine = schedParts.map((t, i) => `<span class="cs-item">${esc(t)}${i < schedParts.length - 1 ? ' ·' : ''}</span>`).join(' ');
 
     // 상태 문구
     let statusHTML = '';

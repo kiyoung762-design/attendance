@@ -40,6 +40,9 @@ async def main():
         has_clock = await page.locator('#heroClock').count()
         btns = await page.evaluate('''() => Array.from(document.querySelectorAll('.btn-clock')).map(b => b.innerText.trim())''')
         print('clock:', has_clock, 'clock buttons:', btns)
+        cs_items = await page.locator('.clock-sched .cs-item').count()
+        print('sched cs-item count (v2 check):', cs_items)
+        await page.screenshot(path=os.path.join(OUT, 'live2-01-main.png'))
         # 직원 추가(김서연) 출근 테스트
         await page.click('.emp-chip:has-text("김서연")'); await page.wait_for_timeout(200)
         if await page.locator('[data-action="clock-in"]').count():
@@ -54,6 +57,7 @@ async def main():
         await page.click('.nav-btn[data-tab="payroll"]'); await page.wait_for_timeout(300)
         await page.locator('[data-action="pay-expand"]').first.click(); await page.wait_for_timeout(300)
         await page.screenshot(path=os.path.join(OUT, 'live-02-payroll.png'))
+        await page.screenshot(path=os.path.join(OUT, 'live2-02-payroll.png'))
         txt = await page.inner_text('#view')
         print('payroll has 실수령액/국민연금:', ('실수령액' in txt) and ('국민연금' in txt))
         # 달력

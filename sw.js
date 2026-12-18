@@ -1,10 +1,10 @@
 /* 출퇴근부 서비스 워커 — 앱 껍데기를 캐시해 오프라인에서도 열린다.
    데이터는 localStorage에만 있으므로 네트워크 요청은 파일(정적 자산)뿐이다. */
-const CACHE = 'attendance-shell-v3';
+const CACHE = 'attendance-shell-v4'; // v4: 👀 오늘 방문자 수 추가
 const FILES = [
   './',
   './index.html',
-  './css/app.css?v=3',
+  './css/app.css?v=4',
   './js/xlsx.js?v=3',
   './js/cloud.js?v=3',
   './js/app.js?v=3',

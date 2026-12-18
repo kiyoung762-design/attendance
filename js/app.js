@@ -125,6 +125,640 @@
   }
   function saveDB() { try { localStorage.setItem(DB_KEY, JSON.stringify(db)); } catch (e) { } }
 
+  /* ───────────────────────── 2-1. 매장 실시간 연동 상태 ───────────────────────── */
+  const SYNC_KEY = 'attendance.sync.v1';
+  const BACKUP_KEY = 'attendance.v1.before-join';
+  const sync = {
+    enabled: false, code: '', name: '', role: 'admin', empId: null,
+    adminPinHash: '', status: 'off', error: '', joinedAt: 0
+  };
+  let empPinOk = false;          // 이번 실행에서 직원 PIN을 통과했는지
+  let syncUnsubs = [];
+  let syncListenersOn = false;
+  let listenSeq = 0;
+
+  function loadSyncCfg() {
+    try {
+      const raw = localStorage.getItem(SYNC_KEY);
+      if (!raw) return null;
+      const o = JSON.parse(raw);
+      if (o && o.enabled && o.code && String(o.code).length === 6) return o;
+    } catch (e) { }
+    return null;
+  }
+  function saveSyncCfg() {
+    try {
+      if (sync.enabled && sync.code) localStorage.setItem(SYNC_KEY, JSON.stringify({ enabled: true, code: sync.code, name: sync.name || '', role: sync.role === 'employee' ? 'employee' : 'admin', empId: sync.empId || null, joinedAt: sync.joinedAt || Date.now() }));
+      else localStorage.removeItem(SYNC_KEY);
+    } catch (e) { }
+  }
+  function restoreSyncCfg(o) {
+    if (!o) return;
+    sync.enabled = true; sync.code = o.code; sync.name = o.name || '';
+    sync.role = o.role === 'employee' ? 'employee' : 'admin';
+    sync.empId = o.empId || null; sync.joinedAt = o.joinedAt || Date.now();
+    sync.status = 'connecting'; sync.error = '';
+  }
+  function syncLive() { return !!(sync.enabled && sync.code); }
+  function isEmployeeMode() { return !!(sync.enabled && sync.role === 'employee'); }
+
+  function cloudFail(e) {
+    console.warn('[출퇴근부 sync]', e);
+    toast((e && e.code === 'permission-denied') ? '매장 접근 권한이 없습니다. 매장 코드를 확인해 주세요.' : '매장 서버에 저장하지 못했습니다. 연결을 확인해 주세요.');
+  }
+
+  /* ── 클라우드로 올리기 ─────────────────────────────────────────────── */
+  function stateForCloud() {
+    const now = Date.now();
+    const employees = db.employees.map((e, i) => Object.assign({}, e, { createdAt: e.createdAt || (now + i), updatedAt: now }));
+    const records = [];
+    Object.keys(db.records).forEach(k => {
+      const r = db.records[k]; if (!r || !r.in) return;
+      const i = k.indexOf('|'); if (i < 1) return;
+      records.push({ empId: k.slice(0, i), date: k.slice(i + 1), in: r.in, out: r.out || null, outings: r.outings || [], memo: r.memo || '' });
+    });
+    const s = db.settings;
+    return {
+      employees, records, leaves: db.leaves.map(l => Object.assign({}, l)),
+      settings: { companyName: s.companyName || '', ownerName: s.ownerName || '', bizNo: s.bizNo || '', rates: s.rates, payrollOpts: s.payrollOpts, updatedAt: now }
+    };
+  }
+  function pushAllToCloud() {
+    if (!syncLive() || isEmployeeMode()) return Promise.resolve();
+    return AttendanceCloud.bulkReplace(sync.code, stateForCloud()).catch(e => { cloudFail(e); });
+  }
+  function pushEmployee(emp) {
+    if (!syncLive() || isEmployeeMode()) return;
+    const i = Math.max(0, db.employees.indexOf(emp));
+    if (!emp.createdAt) emp.createdAt = (sync.joinedAt || Date.now()) + i;
+    emp.updatedAt = Date.now();
+    AttendanceCloud.setEmployee(sync.code, emp).catch(cloudFail);
+  }
+  function pushRecord(empId, date) {
+    if (!syncLive()) return;
+    const rec = db.records[recKey(empId, date)];
+    if (!rec) { AttendanceCloud.deleteRecord(sync.code, empId, date).catch(cloudFail); return; }
+    AttendanceCloud.setRecord(sync.code, Object.assign({ empId, date }, rec)).catch(cloudFail);
+  }
+  function deleteRecordCloud(empId, date) {
+    if (!syncLive()) return;
+    AttendanceCloud.deleteRecord(sync.code, empId, date).catch(cloudFail);
+  }
+  function pushLeave(l) {
+    if (!syncLive()) return;
+    AttendanceCloud.setLeave(sync.code, l).catch(cloudFail);
+  }
+  function deleteLeaveCloud(id) {
+    if (!syncLive()) return;
+    AttendanceCloud.deleteLeave(sync.code, id).catch(cloudFail);
+  }
+  function pushSettings() {
+    if (!syncLive() || isEmployeeMode()) return;
+    const s = db.settings;
+    AttendanceCloud.setSettings(sync.code, { companyName: s.companyName || '', ownerName: s.ownerName || '', bizNo: s.bizNo || '', rates: s.rates, payrollOpts: s.payrollOpts, updatedAt: Date.now() }).catch(cloudFail);
+  }
+
+  /* ── 클라우드에서 받아오기(실시간 스냅샷) ───────────────────────────── */
+  function applyRemoteEmployees(list) {
+    const emps = list.map(o => { const e = Object.assign({}, o); delete e.updatedAt; return e; }).filter(e => e && e.id);
+    emps.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || String(a.name || '').localeCompare(String(b.name || '')));
+    db.employees = emps;
+    saveDB();
+    render();
+  }
+  function applyRemoteRecords(list) {
+    const recs = {};
+    list.forEach(o => {
+      if (!o || !o.empId || !o.date || !o.in) return;
+      recs[recKey(o.empId, o.date)] = { in: o.in, out: o.out || null, outings: Array.isArray(o.outings) ? o.outings : [], memo: o.memo || '' };
+    });
+    db.records = recs;
+    saveDB();
+    render();
+  }
+  function applyRemoteLeaves(list) {
+    db.leaves = list.map(o => { const l = Object.assign({}, o); delete l.updatedAt; return l; }).filter(l => l && l.id);
+    saveDB();
+    render();
+  }
+  function applyRemoteSettings(data) {
+    if (!data) { if (sync.role === 'admin') pushSettings(); return; }
+    const ui = Object.assign({}, db.settings.ui);
+    const next = Object.assign(defaultSettings(), data);
+    next.rates = Object.assign({}, DEFAULT_RATES, data.rates || {});
+    next.payrollOpts = Object.assign({ insurance: true, tax: true, unusedLeave: false }, data.payrollOpts || {});
+    next.ui = ui;
+    delete next.updatedAt;
+    db.settings = next;
+    saveDB();
+    render();
+  }
+  function applyRemoteMeta(p) {
+    if (!p.exists) return;
+    const m = p.data || {};
+    if (m.name && m.name !== sync.name) { sync.name = m.name; saveSyncCfg(); }
+    sync.adminPinHash = m.adminPin || '';
+  }
+
+  /* ── 실시간 수신 연결 ───────────────────────────────────────────────── */
+  function stopSyncListeners() {
+    listenSeq += 1;
+    syncUnsubs.forEach(u => { try { u(); } catch (e) { } });
+    syncUnsubs = [];
+    syncListenersOn = false;
+  }
+  function startSyncListeners() {
+    stopSyncListeners();
+    if (!syncLive()) return;
+    const seq = listenSeq;
+    const employee = isEmployeeMode();
+    sync.status = 'connecting'; sync.error = '';
+    AttendanceCloud.listen(sync.code, {
+      onMeta: p => {
+        if (seq !== listenSeq) return;
+        if (!p.exists) { sync.status = 'missing'; sync.error = '매장을 찾을 수 없습니다'; render(); return; }
+        applyRemoteMeta(p);
+        if (sync.status !== 'live') { sync.status = 'live'; sync.error = ''; }
+        syncListenersOn = true;
+        render();
+      },
+      onEmployees: list => { if (seq !== listenSeq) return; syncListenersOn = true; applyRemoteEmployees(list); },
+      onRecords: list => { if (seq !== listenSeq) return; applyRemoteRecords(list); },
+      onLeaves: list => { if (seq !== listenSeq) return; applyRemoteLeaves(list); },
+      onSettings: employee ? null : data => { if (seq !== listenSeq) return; applyRemoteSettings(data); },
+      onError: e => {
+        if (seq !== listenSeq) return;
+        console.warn('[출퇴근부 sync]', e);
+        sync.status = 'error';
+        sync.error = (e && e.code === 'permission-denied') ? '매장 접근 권한이 없습니다' : '연결이 끊겼습니다. 다시 연결하는 중…';
+        render();
+      }
+    }).then(unsub => {
+      if (seq !== listenSeq || !sync.enabled) { try { unsub(); } catch (e) { } return; }
+      syncUnsubs.push(unsub);
+    }).catch(e => {
+      if (seq !== listenSeq) return;
+      console.warn('[출퇴근부 sync]', e);
+      sync.status = 'error';
+      sync.error = '연결할 수 없습니다. 인터넷 연결을 확인해 주세요.';
+      render();
+    });
+  }
+  function bootSync() {
+    sync.status = 'connecting'; sync.error = '';
+    AttendanceCloud.ensure().then(() => {
+      if (!sync.enabled) return;
+      startSyncListeners();
+    }).catch(e => {
+      console.warn('[출퇴근부 sync]', e);
+      sync.status = 'error';
+      sync.error = '연결할 수 없습니다. 인터넷 연결을 확인해 주세요.';
+      render();
+    });
+  }
+
+  /* ── 주소로 들어온 초대 링크(?store=CODE&emp=ID) ─────────────────────── */
+  function applyUrlJoin() {
+    let p = { store: '', emp: '' };
+    try {
+      const q = new URLSearchParams(location.search);
+      p = { store: AttendanceCloud.normCode(q.get('store') || ''), emp: q.get('emp') || '' };
+    } catch (e) { return; }
+    if (p.store.length !== 6) return;
+    const prev = loadSyncCfg();
+    const sameEmployeeDevice = prev && prev.code === p.store && prev.role === 'employee';
+    if (!sameEmployeeDevice) {
+      try { if (db.employees.length || Object.keys(db.records).length) localStorage.setItem(BACKUP_KEY, JSON.stringify(db)); } catch (e) { }
+      db = freshDB(); saveDB();
+    }
+    sync.enabled = true; sync.code = p.store; sync.role = 'employee';
+    sync.empId = p.emp ? decodeURIComponent(p.emp) : (sameEmployeeDevice ? prev.empId : null);
+    sync.name = sameEmployeeDevice ? (prev.name || '') : '';
+    sync.joinedAt = Date.now(); sync.status = 'connecting'; sync.error = '';
+    empPinOk = false;
+    saveSyncCfg();
+    try { history.replaceState(null, '', location.pathname + location.hash); } catch (e) { }
+  }
+
+  /* ── 공통 도구 ──────────────────────────────────────────────────────── */
+  function inviteLink(empId) {
+    const base = location.origin + location.pathname;
+    return base + '?store=' + encodeURIComponent(sync.code) + (empId ? '&emp=' + encodeURIComponent(empId) : '');
+  }
+  function copyText(text) {
+    const fallback = () => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text; ta.style.position = 'fixed'; ta.style.left = '-9999px';
+        document.body.appendChild(ta); ta.focus(); ta.select();
+        const ok = document.execCommand('copy'); ta.remove(); return ok;
+      } catch (e) { return false; }
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(text).then(() => true).catch(() => fallback());
+    return Promise.resolve(fallback());
+  }
+  function randomPin() { return String(Math.floor(1000 + Math.random() * 9000)); }
+  function syncBannerHTML() {
+    if (!sync.enabled) {
+      return `<div class="sync-banner">
+        <div class="sync-banner-txt"><b>직원이 각자 폰에서 찍게 하려면</b><span>매장 코드 하나로 직원 출퇴근·휴가를 실시간으로 모읍니다</span></div>
+        <button type="button" class="btn btn-primary btn-sm" data-action="store-connect">매장 연동 켜기</button>
+      </div>`;
+    }
+    const st = sync.status === 'live' ? ['on', '실시간 연결됨'] : sync.status === 'error' ? ['err', '연결 끊김 · 다시 연결 중'] : sync.status === 'missing' ? ['err', '매장을 찾을 수 없음'] : ['ing', '연결 중…'];
+    return `<div class="sync-banner is-${st[0]}">
+      <div class="sync-banner-txt"><b><i class="sync-dot"></i>${esc(sync.name || '내 매장')} · ${st[1]}</b><span>매장 코드 <span class="code-chip">${esc(sync.code)}</span></span></div>
+      <button type="button" class="btn btn-sm" data-action="store-panel">연동 관리</button>
+    </div>`;
+  }
+
+  /* ── 사장님: 매장 연동 켜기 ─────────────────────────────────────────── */
+  function openStoreModal() {
+    const defName = db.settings.companyName || '';
+    openModal(`<div class="modal-head">
+        <h3 class="modal-title">매장 실시간 연동 켜기<small>직원 폰에서 찍은 출퇴근·휴가가 이 화면에 바로 들어옵니다</small></h3>
+        <button type="button" class="modal-close" data-action="modal-close" aria-label="닫기">${IC.x}</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid">
+          <div class="field span-2"><label>매장 이름 <span class="req">*</span></label><input type="text" class="input" id="stName" maxlength="30" placeholder="예) 한빛다이닝" value="${esc(defName)}"></div>
+          <div class="field span-2"><label>사장님 PIN (4자리) <span class="req">*</span></label>
+            <div class="input-group"><input type="text" class="input" id="stAdminPin" inputmode="numeric" maxlength="4" value="${randomPin()}"><span class="suffix">4자리</span></div>
+            <div class="hint">직원이 ‘사장님 화면’으로 바꿀 때 묻는 잠금 번호입니다. 직원에게는 알려주지 마세요.</div>
+          </div>
+        </div>
+        <div class="store-info">연동을 켜면 이 기기에 있는 직원 <b>${db.employees.length}명</b>과 출퇴근·휴가 기록이 매장 서버로 올라가고, 이후 직원 폰과 실시간으로 같은 내용을 주고받습니다.</div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-action="modal-close">취소</button>
+        <button type="button" class="btn btn-primary" data-action="store-create" id="btnStoreCreate">연동 켜기</button>
+      </div>`);
+  }
+
+  function createStoreFlow() {
+    const nameEl = document.getElementById('stName'), pinEl = document.getElementById('stAdminPin'), btn = document.getElementById('btnStoreCreate');
+    const name = (nameEl ? nameEl.value : '').trim();
+    const pin = (pinEl ? pinEl.value : '').trim();
+    if (!name) { toast('매장 이름을 입력해 주세요'); return; }
+    if (!/^\d{4}$/.test(pin)) { toast('사장님 PIN은 숫자 4자리로 입력해 주세요'); return; }
+    if (btn) { btn.disabled = true; btn.textContent = '여는 중…'; }
+    AttendanceCloud.ensure().then(() => {
+      let tries = 0;
+      const pick = () => AttendanceCloud.getMeta(AttendanceCloud.randomCode(6)).then(m => {
+        return Promise.resolve(m);
+      });
+      /* 겹치지 않는 매장 코드를 찾는다 */
+      const findCode = () => {
+        tries += 1;
+        const code = AttendanceCloud.randomCode(6);
+        return AttendanceCloud.getMeta(code).then(m => m.exists && tries < 8 ? findCode() : code);
+      };
+      return findCode();
+    }).then(code => {
+      const now = Date.now();
+      const pinHash = String(hashStr(pin));
+      return AttendanceCloud.createStore(code, { name, adminPin: pinHash, createdAt: now, updatedAt: now, schema: 1 }).then(() => {
+        sync.enabled = true; sync.code = code; sync.name = name; sync.role = 'admin'; sync.empId = null;
+        sync.adminPinHash = pinHash; sync.status = 'live'; sync.error = ''; sync.joinedAt = now;
+        saveSyncCfg();
+        if (!db.settings.companyName) { db.settings.companyName = name; saveDB(); }
+        return AttendanceCloud.bulkReplace(code, stateForCloud()).catch(e => {
+          console.warn('[출퇴근부 sync]', e);
+          toast('연동은 켜졌지만 기존 기록을 모두 올리지 못했습니다. 잠시 후 다시 시도해 주세요.');
+        }).then(() => {
+          startSyncListeners();
+          closeModal(); render();
+          openStoreReadyModal(code, pin, name);
+        });
+      });
+    }).catch(e => {
+      console.warn('[출퇴근부 sync]', e);
+      if (btn) { btn.disabled = false; btn.textContent = '연동 켜기'; }
+      toast('매장 연동을 켜지 못했습니다. 인터넷 연결을 확인해 주세요.');
+    });
+  }
+
+  function openStoreReadyModal(code, pin, name) {
+    openModal(`<div class="modal-head">
+        <h3 class="modal-title">매장 연동이 켜졌습니다<small>${esc(name)}</small></h3>
+        <button type="button" class="modal-close" data-action="modal-close" aria-label="닫기">${IC.x}</button>
+      </div>
+      <div class="modal-body">
+        <div class="store-ready">
+          <div class="store-ready-row"><span>매장 코드</span><b class="store-code" id="readyCode">${esc(code)}</b><button type="button" class="btn btn-xs btn-soft" data-action="copy-code">복사</button></div>
+          <div class="store-ready-row"><span>사장님 PIN</span><b class="store-pin" id="readyPin">${esc(pin)}</b></div>
+        </div>
+        <p class="hint" style="margin-top:12px;line-height:1.65">· <b>초대 링크</b>: 직원 관리 탭에서 직원마다 [초대 링크 복사]를 눌러 보내면, 그 직원 폰에서 바로 본인 이름으로 열립니다.<br>· <b>매장 코드만 알려주는 방법</b>: 직원이 앱 첫 화면에서 [직원으로 입장]을 누르고 코드 ${esc(code)}를 입력한 뒤 자기 이름을 고릅니다.<br>· 사장님 PIN은 직원에게 알리지 마세요. 잊으면 연동 관리에서 바꿀 수 있습니다.</p>
+        <div class="data-btns" style="margin-top:12px"><button type="button" class="btn btn-sm btn-soft" data-action="copy-store-link">매장 입장 링크 복사</button></div>
+      </div>
+      <div class="modal-foot"><button type="button" class="btn btn-primary" data-action="modal-close">확인</button></div>`);
+  }
+
+  function openStorePanel() {
+    if (!sync.enabled) { openStoreModal(); return; }
+    const st = sync.status === 'live' ? '실시간 연결됨' : sync.status === 'error' ? '연결이 끊겼습니다(자동 재연결 중)' : '연결 중…';
+    openModal(`<div class="modal-head">
+        <h3 class="modal-title">매장 실시간 연동<small>${esc(sync.name || '내 매장')} · ${st}</small></h3>
+        <button type="button" class="modal-close" data-action="modal-close" aria-label="닫기">${IC.x}</button>
+      </div>
+      <div class="modal-body">
+        <div class="store-ready">
+          <div class="store-ready-row"><span>매장 코드</span><b class="store-code" id="panelCode">${esc(sync.code)}</b><button type="button" class="btn btn-xs btn-soft" data-action="copy-code">복사</button></div>
+        </div>
+        <p class="hint" style="margin-top:10px">직원에게 매장 코드 <b>${esc(sync.code)}</b>를 알려주면, 직원이 [직원으로 입장]에서 코드를 넣고 자기 이름을 고릅니다.</p>
+        <div class="data-btns" style="margin-top:10px">
+          <button type="button" class="btn btn-sm btn-soft" data-action="copy-store-link">매장 입장 링크 복사</button>
+        </div>
+        <div class="settings-block" style="margin-top:14px;margin-bottom:0">
+          <h4>사장님 PIN 변경</h4>
+          <div class="hint" style="margin-bottom:8px">직원이 이 기기에서 ‘사장님 화면’으로 바꿀 때 묻는 4자리 번호입니다.</div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <input type="text" class="input" id="stNewPin" inputmode="numeric" maxlength="4" placeholder="새 PIN 4자리" style="max-width:160px">
+            <button type="button" class="btn btn-sm" data-action="store-pin-save">PIN 변경</button>
+          </div>
+        </div>
+        <div class="settings-block" style="margin-top:14px;margin-bottom:0">
+          <h4>이 기기에서 연동 끄기</h4>
+          <div class="hint" style="margin-bottom:8px">이 기기에서만 실시간 연동을 끊습니다. 매장 서버의 자료는 그대로 남고, 지금 이 기기에 있는 자료도 그대로 유지됩니다.</div>
+          <button type="button" class="btn btn-sm btn-danger" data-action="store-disconnect">연동 끄기</button>
+        </div>
+      </div>
+      <div class="modal-foot"><button type="button" class="btn" data-action="modal-close">닫기</button></div>`, 'modal-wide');
+  }
+
+  function disconnectStore() {
+    stopSyncListeners();
+    sync.enabled = false; sync.code = ''; sync.name = ''; sync.role = 'admin'; sync.empId = null;
+    sync.adminPinHash = ''; sync.status = 'off'; sync.error = ''; empPinOk = false;
+    saveSyncCfg();
+    closeModal(); render();
+    toast('이 기기에서 매장 연동을 껐습니다');
+  }
+
+  function changeAdminPinFlow() {
+    const el = document.getElementById('stNewPin');
+    const v = (el ? el.value : '').trim();
+    if (!/^\d{4}$/.test(v)) { toast('새 PIN은 숫자 4자리로 입력해 주세요'); return; }
+    const h = String(hashStr(v));
+    AttendanceCloud.updateMeta(sync.code, { adminPin: h, updatedAt: Date.now() }).then(() => {
+      sync.adminPinHash = h; closeModal(); toast('사장님 PIN을 바꿨습니다');
+    }).catch(e => { cloudFail(e); });
+  }
+
+  /* ── 직원: 매장 코드로 입장 / 초대 링크 ─────────────────────────────── */
+  function openEmpEntryModal() {
+    openModal(`<div class="modal-head">
+        <h3 class="modal-title">직원으로 입장<small>사장님이 알려준 매장 코드 6자리를 입력하세요</small></h3>
+        <button type="button" class="modal-close" data-action="modal-close" aria-label="닫기">${IC.x}</button>
+      </div>
+      <div class="modal-body">
+        <div class="field"><label>매장 코드</label>
+          <input type="text" class="input code-input" id="joinCode" maxlength="6" placeholder="ABC234" autocapitalize="characters" autocomplete="off" spellcheck="false">
+          <div class="hint" style="margin-top:6px">영문 대문자와 숫자 6자리입니다. 초대 링크를 받았다면 링크를 누르면 바로 열립니다.</div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-action="modal-close">취소</button>
+        <button type="button" class="btn btn-primary" data-action="join-go" id="btnJoinGo">입장</button>
+      </div>`);
+  }
+
+  function joinStoreFlow() {
+    const el = document.getElementById('joinCode'), btn = document.getElementById('btnJoinGo');
+    const code = AttendanceCloud.normCode(el ? el.value : '');
+    if (code.length !== 6) { toast('매장 코드 6자리를 입력해 주세요'); return; }
+    if (btn) { btn.disabled = true; btn.textContent = '확인 중…'; }
+    AttendanceCloud.ensure().then(() => AttendanceCloud.getMeta(code)).then(m => {
+      if (!m.exists) {
+        if (btn) { btn.disabled = false; btn.textContent = '입장'; }
+        toast('매장을 찾을 수 없습니다. 매장 코드를 확인해 주세요');
+        return;
+      }
+      try { if (db.employees.length || Object.keys(db.records).length) localStorage.setItem(BACKUP_KEY, JSON.stringify(db)); } catch (e) { }
+      db = freshDB(); saveDB(); initState();
+      sync.enabled = true; sync.code = code; sync.name = (m.data && m.data.name) || ''; sync.role = 'employee'; sync.empId = null;
+      sync.adminPinHash = (m.data && m.data.adminPin) || ''; sync.joinedAt = Date.now(); sync.status = 'live'; sync.error = '';
+      empPinOk = false;
+      saveSyncCfg(); closeModal(); render();
+      startSyncListeners();
+    }).catch(e => {
+      console.warn('[출퇴근부 sync]', e);
+      if (btn) { btn.disabled = false; btn.textContent = '입장'; }
+      toast('연결할 수 없습니다. 인터넷 연결을 확인해 주세요');
+    });
+  }
+
+  function connectProblemHTML(title, msg) {
+    return `<div class="card connect-problem">
+      <div class="connect-ico">${IC.logout}</div>
+      <h3>${esc(title)}</h3><p>${esc(msg)}</p>
+      <button type="button" class="btn btn-primary" data-action="emp-entry">매장 코드 다시 입력</button>
+    </div>`;
+  }
+  function storePickerHTML(msg) {
+    const loading = !syncListenersOn && sync.status !== 'live';
+    let inner = '';
+    if (loading) inner = `<div class="pick-loading">매장 정보를 불러오는 중…</div>`;
+    else if (!db.employees.length) inner = `<div class="pick-loading">매장에 등록된 직원이 아직 없습니다.<br>사장님께 직원 등록을 요청해 주세요.</div>`;
+    else inner = `<div class="pick-grid">${db.employees.map(e => `<button type="button" class="pick-emp" data-action="emp-pick" data-id="${esc(e.id)}">${avatarHTML(e)}<b>${esc(e.name)}</b><span>${esc(e.role || '')}</span></button>`).join('')}</div>`;
+    return `<div class="card pick-card">
+      <div class="pick-head"><span class="pick-logo">${IC.users}</span><div><h3>${esc(sync.name || '매장 연결')}</h3><p>본인 이름을 선택하면 출퇴근 화면이 열립니다.</p></div></div>
+      ${msg ? `<div class="pick-msg">${esc(msg)}</div>` : ''}
+      ${inner}
+      <button type="button" class="btn btn-sm btn-ghost pick-other" data-action="emp-entry">다른 매장 코드 입력</button>
+    </div>`;
+  }
+  function empPinGateHTML(emp) {
+    return `<div class="card pin-gate">
+      ${avatarHTML(emp, 'lg')}
+      <h3>${esc(emp.name)}님 본인 확인</h3>
+      <p>직원 PIN 4자리를 입력해 주세요.</p>
+      <input type="password" class="input pin-input" id="empPinInput" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="••••">
+      <button type="button" class="btn btn-primary btn-block" data-action="emp-pin-ok">입장하기</button>
+      <button type="button" class="btn btn-sm btn-ghost" data-action="emp-next">다른 직원 선택</button>
+    </div>`;
+  }
+
+  function empMainHTML(emp) {
+    const today = todayStr();
+    const nowMin = nowMinutes();
+    const info = dayInfo(emp, today, today, nowMin);
+    const year = Number(today.slice(0, 4));
+    const sum = leaveSummary(emp, year);
+    const ym = ymOf(today);
+    const myLeaves = db.leaves.filter(l => l.empId === emp.id && (Number((l.startDate || '').slice(0, 4)) === year || Number((l.endDate || '').slice(0, 4)) === year))
+      .slice().sort((a, b) => (a.startDate < b.startDate ? 1 : a.startDate > b.startDate ? -1 : 0));
+    const recDates = [];
+    for (let d = daysInMonth(ym); d >= 1; d--) {
+      const ds = ym + '-' + pad2(d);
+      if (getRec(emp.id, ds)) recDates.push(ds);
+    }
+    const now = new Date();
+    let html = `<section class="hero emp-hero">
+      <div class="hero-top"><div class="hero-date">${fullDateLabel(today)}</div><div class="hero-company">${esc(sync.name || db.settings.companyName || '')}</div></div>
+      <div class="hero-mid">
+        <div class="hero-clock" id="heroClock">${pad2(now.getHours())}:${pad2(now.getMinutes())}<small>${pad2(now.getSeconds())}</small></div>
+        <div class="hero-stats">
+          <div class="hero-chip"><b>${sum.remain}</b><span>연차 잔여</span></div>
+          <div class="hero-chip"><b>${recDates.length}</b><span>이번 달 출근</span></div>
+        </div>
+      </div>
+      <div class="hero-sub">${esc(emp.name)}님${emp.role ? ' · ' + esc(emp.role) : ''} · 사장님 화면과 실시간 연동 중</div>
+    </section>`;
+
+    html += clockCardHTML(emp, info, true);
+
+    const pct = sum.total > 0 ? Math.min(100, Math.round((sum.used / sum.total) * 100)) : 0;
+    html += `<div class="section-head"><div class="section-title">내 연차 <span class="sub">${year}년 · 승인된 휴가만 차감</span></div>
+      <button type="button" class="btn btn-primary btn-sm" data-action="emp-leave-apply">${IC.plus}휴가 신청</button></div>`;
+    html += `<div class="card leave-sum-card">
+      <div class="leave-sum-top">
+        ${avatarHTML(emp)}
+        <div class="leave-sum-info">
+          <div class="leave-sum-name">${esc(emp.name)} ${emp.role ? `<small>${esc(emp.role)}</small>` : ''} ${sum.pendingCount ? `<span class="badge badge-pending">대기 ${sum.pendingCount}건</span>` : ''}</div>
+          <div class="leave-bar"><i class="${sum.remain < 0 ? 'over' : ''}" style="width:${pct}%"></i></div>
+          <div class="leave-sum-sub"><span>사용 ${sum.used}일${sum.pending ? ` (+대기 ${sum.pending}일)` : ''}</span><span>총 ${sum.total}일</span></div>
+        </div>
+        <div class="leave-sum-num"><b>${sum.remain}</b><span>일 남음</span></div>
+      </div>
+    </div>`;
+    if (myLeaves.length) {
+      html += `<div class="card emp-leave-list">` + myLeaves.map(l => {
+        const t = LEAVE_TYPES[l.type] || { label: l.type };
+        const dateTxt = l.startDate === l.endDate ? dateLabel(l.startDate) : `${dateLabel(l.startDate)} ~ ${dateLabel(l.endDate)}`;
+        return `<div class="leave-item">
+          <div class="leave-item-main">
+            <div class="leave-item-title"><span class="badge badge-leave">${esc(t.label)}</span> <span class="badge badge-${l.status}">${STATUS_LABEL[l.status] || l.status}</span></div>
+            <div class="leave-item-date">${dateTxt}${l.memo ? ` · <span class="memo">${esc(l.memo)}</span>` : ''}</div>
+          </div>
+          ${l.status === 'pending' ? `<div class="leave-item-actions"><button type="button" class="btn btn-xs btn-ghost" data-action="emp-leave-cancel" data-id="${esc(l.id)}">신청 취소</button></div>` : ''}
+        </div>`;
+      }).join('') + `</div>`;
+    }
+
+    html += `<div class="section-head"><div class="section-title">이번 달 출퇴근 기록 <span class="sub">${monthLabel(ym)} · ${recDates.length}일</span></div></div>`;
+    if (!recDates.length) {
+      html += `<div class="empty"><div class="empty-ico">${IC.calendar}</div><h3>이번 달 기록이 아직 없어요</h3><p>출근 버튼을 누르면 오늘 기록이 여기에 쌓입니다.</p></div>`;
+    } else {
+      html += `<div class="card emp-rec-list">` + recDates.map(ds => {
+        const r = getRec(emp.id, ds);
+        const i2 = dayInfo(emp, ds, today, nowMin);
+        const dd = parseYmd(ds);
+        const outTxt = r.out ? r.out : (ds === today ? '근무 중' : '—');
+        const nOut = (r.outings || []).length;
+        const durTxt = (i2.hasOut || ds !== today) ? hmDur(i2.workMin || 0) : hmDur(i2.liveMin || 0);
+        return `<div class="emp-rec-row">
+          <div class="emp-rec-date"><b>${dd.getDate()}</b><span>${WD[dd.getDay()]}</span></div>
+          <div class="emp-rec-main">
+            <div class="emp-rec-time">${esc(r.in)} – ${esc(outTxt)}</div>
+            <div class="emp-rec-sub">${durTxt}${nOut ? ` · 외출 ${nOut}회` : ''}${r.memo ? ` · ${esc(r.memo)}` : ''}</div>
+          </div>
+          ${statusBadge(i2)}
+        </div>`;
+      }).join('') + `</div>`;
+    }
+    return html;
+  }
+
+  function renderEmployee() {
+    document.body.classList.add('mode-employee');
+    const emp = sync.empId ? empById(sync.empId) : null;
+    const pt = document.getElementById('pageTitle'); if (pt) pt.textContent = '내 출퇴근';
+    const bn = document.getElementById('topBrandName'); if (bn) bn.textContent = sync.name || '출퇴근부';
+    const sub = document.getElementById('topCompanySub'); if (sub) sub.textContent = emp ? emp.name + '님' : '직원 출퇴근';
+    const chip = document.getElementById('todayChip'); if (chip) chip.textContent = dateLabel(todayStr());
+    const sw = document.getElementById('btnAdminSwitch'); if (sw) sw.style.display = '';
+    document.querySelectorAll('#navItems .nav-btn').forEach(b => b.classList.remove('is-active'));
+    const view = document.getElementById('view');
+    if (sync.status === 'missing') { view.innerHTML = connectProblemHTML('매장을 찾을 수 없습니다', '매장 코드를 다시 확인해 주세요.'); return; }
+    if (sync.status === 'error' && !syncListenersOn) { view.innerHTML = connectProblemHTML('매장에 연결하지 못했습니다', sync.error || '인터넷 연결을 확인해 주세요.'); return; }
+    if (!sync.empId) { view.innerHTML = storePickerHTML(); return; }
+    if (!emp) { view.innerHTML = storePickerHTML(sync.status === 'live' ? '내 이름을 찾을 수 없습니다. 아래에서 다시 선택해 주세요.' : ''); return; }
+    if (emp.pinHash && !empPinOk) { view.innerHTML = empPinGateHTML(emp); return; }
+    view.innerHTML = empMainHTML(emp);
+  }
+
+  function openEmpLeaveModal() {
+    const emp = empById(sync.empId);
+    if (!emp) return;
+    const today = todayStr();
+    openModal(`<div class="modal-head">
+        <h3 class="modal-title">휴가 신청<small>${esc(emp.name)} · 사장님 승인 후 연차에 반영됩니다</small></h3>
+        <button type="button" class="modal-close" data-action="modal-close" aria-label="닫기">${IC.x}</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid">
+          <div class="field span-2"><label>휴가 종류</label>
+            <div class="select-wrap" style="width:100%"><select class="select" id="lvType" style="width:100%">${LEAVE_ORDER.map(k => `<option value="${k}">${LEAVE_TYPES[k].label}${LEAVE_TYPES[k].half ? ' (0.5일 차감)' : LEAVE_TYPES[k].deduct ? ' (1일 차감)' : LEAVE_TYPES[k].paid ? ' (유급)' : ' (무급)'}</option>`).join('')}</select>${IC.chev}</div>
+          </div>
+          <div class="field"><label>시작일</label><input type="date" class="input" id="lvStart" value="${today}"></div>
+          <div class="field"><label>종료일</label><input type="date" class="input" id="lvEnd" value="${today}"></div>
+          <div class="field span-2"><label>사유 / 메모</label><input type="text" class="input" id="lvMemo" maxlength="60" placeholder="예) 개인 사정, 병원 방문"></div>
+        </div>
+        <div class="hint" id="lvHint" style="margin-top:10px"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-action="modal-close">취소</button>
+        <button type="button" class="btn btn-primary" data-action="emp-leave-save">휴가 신청</button>
+      </div>`);
+    syncLeaveForm();
+  }
+
+  function saveEmpLeaveForm() {
+    const emp = empById(sync.empId);
+    if (!emp) return;
+    const type = document.getElementById('lvType').value;
+    const start = document.getElementById('lvStart').value;
+    let end = document.getElementById('lvEnd').value || start;
+    const memo = (document.getElementById('lvMemo').value || '').trim();
+    if (!start) { toast('날짜를 입력해 주세요'); return; }
+    const t = LEAVE_TYPES[type] || {};
+    if (t.half) end = start;
+    if (end < start) { toast('종료일이 시작일보다 빠릅니다'); return; }
+    for (const l of db.leaves) {
+      if (l.empId !== emp.id || l.status === 'rejected') continue;
+      if (!(l.endDate < start || l.startDate > end)) { toast('해당 기간에 이미 휴가 신청이 있습니다'); return; }
+    }
+    const leave = { id: uid('lv'), empId: emp.id, type, startDate: start, endDate: end, memo, status: 'pending', createdAt: new Date().toISOString(), by: 'employee' };
+    db.leaves.push(leave);
+    saveDB(); pushLeave(leave); closeModal(); render();
+    toast(`${t.label || '휴가'} 신청 완료 · 사장님 승인을 기다립니다`);
+  }
+
+  /* ── 직원 → 사장님 화면 전환(PIN 확인) ──────────────────────────────── */
+  function openAdminPinModal() {
+    openModal(`<div class="modal-head">
+        <h3 class="modal-title">사장님 화면 열기<small>사장님 PIN 4자리를 입력하세요</small></h3>
+        <button type="button" class="modal-close" data-action="modal-close" aria-label="닫기">${IC.x}</button>
+      </div>
+      <div class="modal-body">
+        <div class="field"><label>사장님 PIN</label>
+          <input type="password" class="input pin-input" id="adminPinInput" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="••••" style="margin:0 auto">
+          <div class="hint" style="margin-top:8px;text-align:center">PIN이 맞아야 직원 관리·급여 화면이 열립니다.</div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-action="modal-close">취소</button>
+        <button type="button" class="btn btn-primary" data-action="admin-pin-ok">열기</button>
+      </div>`);
+  }
+
+  function verifyAdminPinFlow() {
+    const el = document.getElementById('adminPinInput');
+    const v = (el ? el.value : '').trim();
+    if (!/^\d{4}$/.test(v)) { toast('PIN 4자리를 입력해 주세요'); return; }
+    const check = h => {
+      if (h === undefined) return;
+      if (!h || String(hashStr(v)) !== String(h)) { toast('PIN이 맞지 않습니다'); return; }
+      sync.role = 'admin'; sync.empId = null; empPinOk = true;
+      saveSyncCfg(); closeModal(); state.tab = 'home';
+      render(); startSyncListeners();
+      toast('사장님 화면으로 전환했습니다');
+    };
+    if (sync.adminPinHash) { check(sync.adminPinHash); return; }
+    AttendanceCloud.getMeta(sync.code).then(m => check(m.exists ? (m.data.adminPin || '') : '')).catch(e => cloudFail(e));
+  }
+
   /* ───────────────────────── 3. 상태 ───────────────────────── */
   const state = {
     tab: 'home',
@@ -615,13 +1249,14 @@
       <div class="empty-actions">
         <button type="button" class="btn btn-primary" data-action="emp-add">직원 등록하기</button>
         <button type="button" class="btn" data-action="demo-load">샘플 데이터로 둘러보기</button>
+        <button type="button" class="btn btn-soft" data-action="emp-entry">직원으로 입장</button>
       </div>
     </div>`;
   }
 
   /* ───────────────────────── 8. 홈 (출퇴근) ───────────────────────── */
   function heroHTML(today, infos) {
-    const company = db.settings.companyName || '매장·사무실 인사관리';
+    const company = db.settings.companyName || (sync.enabled ? sync.name : '') || '매장·사무실 인사관리';
     const n = infos ? {
       in: infos.filter(i => i.rec && i.rec.in).length,
       working: infos.filter(i => i.status === 'working' || i.status === 'away').length,
@@ -641,11 +1276,11 @@
           <div class="hero-chip"><b>${n.leave}</b><span>연차</span></div>
         </div>
       </div>
-      <div class="hero-sub"><svg viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>모든 기록은 이 기기에만 저장됩니다 · 서버 전송 없음</div>
+      <div class="hero-sub"><svg viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>${sync.enabled ? `실시간 연동 중 · 매장 코드 ${esc(sync.code)}` : '모든 기록은 이 기기에만 저장됩니다 · 서버 전송 없음'}</div>
     </section>`;
   }
 
-  function clockCardHTML(emp, info) {
+  function clockCardHTML(emp, info, noEdit) {
     const rec = info.rec;
     const hasIn = !!(rec && rec.in);
     const done = !!(rec && rec.in && rec.out);
@@ -684,7 +1319,7 @@
 
     let actionsHTML = '';
     if (done) {
-      actionsHTML = `<div class="clock-done">${IC.check}<span>오늘 근무 완료 · 실근무 <b>${hmDur(info.workMin)}</b></span><button type="button" class="link-btn" data-action="edit-day" data-id="${emp.id}" data-date="${info.date}">시간 수정</button></div>`;
+      actionsHTML = `<div class="clock-done">${IC.check}<span>오늘 근무 완료 · 실근무 <b>${hmDur(info.workMin)}</b></span>${noEdit ? '' : `<button type="button" class="link-btn" data-action="edit-day" data-id="${emp.id}" data-date="${info.date}">시간 수정</button>`}</div>`;
     } else if (hasIn && openOuting) {
       actionsHTML = `<div class="action-grid double-main">
         <button type="button" class="btn-clock back" data-action="clock-back" data-id="${emp.id}">${IC.back}복귀</button>
@@ -698,7 +1333,7 @@
     } else if (info.status === 'leave') {
       actionsHTML = `<div style="display:flex;gap:8px;align-items:center;background:var(--violet-bg);border:1px solid #d9d7ff;border-radius:13px;padding:11px 13px;font-size:13px;font-weight:600;color:#4338ca">
         <span style="flex:1">${esc(leaveTypeLabel(info.leave.type))} 승인된 날입니다.${info.leave.memo ? ' · ' + esc(info.leave.memo) : ''}</span>
-        <button type="button" class="link-btn" data-action="edit-day" data-id="${emp.id}" data-date="${info.date}">출근 기록 추가</button>
+        ${noEdit ? '' : `<button type="button" class="link-btn" data-action="edit-day" data-id="${emp.id}" data-date="${info.date}">출근 기록 추가</button>`}
       </div>`;
     } else {
       actionsHTML = `<div class="action-grid single">
@@ -727,7 +1362,7 @@
         </div>
         <div class="clock-status-line">
           <span class="grow">${statusHTML}</span>
-          ${rec ? `<button type="button" class="link-btn" data-action="edit-day" data-id="${emp.id}" data-date="${info.date}">시간 수정</button>` : ''}
+          ${rec && !noEdit ? `<button type="button" class="link-btn" data-action="edit-day" data-id="${emp.id}" data-date="${info.date}">시간 수정</button>` : ''}
         </div>
         ${actionsHTML}
       </div>
@@ -739,13 +1374,13 @@
     const nowMin = nowMinutes();
     const emps = db.employees;
     if (!emps.length) {
-      return heroHTML(today, null) + `<div style="margin-top:14px">${emptyEmployeesHTML('직원을 등록하고 출근·퇴근을 기록해 보세요. 샘플 직원 3명으로 먼저 둘러볼 수도 있어요.')}</div>`;
+      return heroHTML(today, null) + syncBannerHTML() + `<div style="margin-top:12px">${emptyEmployeesHTML('직원을 등록하고 출근·퇴근을 기록해 보세요. 샘플 직원 3명으로 먼저 둘러볼 수도 있어요.')}</div>`;
     }
     const infos = emps.map(e => dayInfo(e, today, today, nowMin));
     const sel = selectedEmp();
     const selInfo = dayInfo(sel, today, today, nowMin);
 
-    let html = heroHTML(today, infos);
+    let html = heroHTML(today, infos) + syncBannerHTML();
 
     // 직원 선택
     html += `<div class="section-head">
@@ -1222,6 +1857,7 @@
           <div class="emp-card-name-row"><span class="emp-card-name">${esc(e.name)}</span>${e.role ? `<span class="emp-card-role">${esc(e.role)}</span>` : ''}<span class="badge badge-line">${e.payType === 'monthly' ? '월급제' : '시급제'}</span></div>
           <div class="emp-card-meta">${payTxt}</div>
           <div class="emp-card-meta">소정 <b>${e.workStart}–${e.workEnd}</b> · 휴게 <b>${e.breakMinutes || 0}분</b> · ${workDaysLabel(e)}<br>연차 <b>${ls.total}일</b> (잔여 ${ls.remain}일)${e.hireDate ? ` · 입사 ${e.hireDate.replace(/-/g, '.')}` : ''}</div>
+          ${sync.enabled ? `<div class="emp-card-invite"><button type="button" class="btn btn-xs btn-soft" data-action="invite-copy" data-id="${esc(e.id)}">초대 링크 복사</button>${e.pinHash ? '<span class="pin-on">PIN 사용</span>' : ''}</div>` : ''}
         </div>
         <div class="emp-card-actions">
           <button type="button" class="btn btn-xs" data-action="emp-edit" data-id="${e.id}">수정</button>
@@ -1283,6 +1919,11 @@
           <div class="field"><label>부양가족 수 <span class="hint" style="font-weight:500">(본인 제외)</span></label>
             <div class="input-group"><input type="number" class="input" id="efDependents" inputmode="numeric" min="0" max="10" step="1" value="${e && e.dependents != null ? e.dependents : 0}"><span class="suffix">명</span></div>
           </div>
+
+          <div class="field span-2"><label>직원 PIN (4자리, 선택)</label>
+            <input type="password" class="input" id="efPin" inputmode="numeric" maxlength="4" autocomplete="new-password" placeholder="${e && e.pinHash ? '바꿀 때만 입력 (비우면 그대로)' : '비우면 PIN 없이 입장'}" style="max-width:240px">
+            <div class="hint">직원 폰에서 본인 확인용 PIN입니다. 비워 두면 이름만 골라 입장합니다.</div>
+          </div>
         </div>
 
         <div class="settings-block" style="margin-top:14px;margin-bottom:0;padding:2px 14px 4px">
@@ -1290,7 +1931,7 @@
           <div class="switch-row"><div class="sw-text">4대보험 공제 대상<small>국민연금·건강보험·장기요양·고용보험 근로자 부담분 공제</small></div>${sw('efInsurance', e ? e.insurance !== false : true)}</div>
           <div class="switch-row"><div class="sw-text">소득세 간이 공제 대상<small>근로소득 간이 추정으로 소득세·지방소득세 공제</small></div>${sw('efTax', e ? e.tax !== false : true)}</div>
         </div>
-        <div class="hint" style="margin-top:10px">부양가족 수는 소득세 간이 추정에만 쓰입니다. 입력한 내용은 이 기기에만 저장됩니다.</div>
+        <div class="hint" style="margin-top:10px">부양가족 수는 소득세 간이 추정에만 쓰입니다.${sync.enabled ? ' 매장 실시간 연동이 켜져 있어 입력한 내용이 매장 서버에 저장되어 직원 폰과 실시간으로 공유됩니다.' : ' 입력한 내용은 이 기기에만 저장됩니다.'}</div>
       </div>
       <div class="modal-foot">
         <button type="button" class="btn" data-action="modal-close">취소</button>
@@ -1332,6 +1973,10 @@
     const annualTotal = Math.max(0, Number(document.getElementById('efAnnual').value) || 0);
     const hireDate = document.getElementById('efHire').value || '';
     const dependents = Math.max(0, Math.round(Number(document.getElementById('efDependents').value) || 0));
+    const pinEl = document.getElementById('efPin');
+    const pinRaw = ((pinEl && pinEl.value) || '').trim();
+    if (pinRaw && !/^\d{4}$/.test(pinRaw)) { toast('직원 PIN은 숫자 4자리로 입력해 주세요'); return; }
+    const prevEmp = editEmpId ? empById(editEmpId) : null;
     const workDays = Array.from(document.querySelectorAll('#efDays button.is-on')).map(b => Number(b.dataset.day));
     if (!workDays.length) { toast('근무 요일을 하나 이상 선택해 주세요'); return; }
     const sw = id => { const el = document.getElementById(id); return el ? el.getAttribute('aria-checked') === 'true' : true; };
@@ -1341,7 +1986,8 @@
       monthlySalary: payType === 'monthly' ? monthlySalary : monthlySalary,
       workStart, workEnd, breakMinutes, workDays: workDays.sort((a, b) => a - b),
       weeklyAllowance: sw('efWeekly'), annualTotal, hireDate, dependents,
-      insurance: sw('efInsurance'), tax: sw('efTax')
+      insurance: sw('efInsurance'), tax: sw('efTax'),
+      pinHash: pinRaw ? hashStr(pinRaw) : (prevEmp ? (prevEmp.pinHash || '') : '')
     };
 
     if (editEmpId) {
@@ -1349,14 +1995,16 @@
       if (!emp) { closeModal(); return; }
       Object.assign(emp, data);
       saveDB(); closeModal(); render();
+      pushEmployee(emp);
       toast(`${emp.name}님 정보를 수정했습니다`);
     } else {
       const usedColors = db.employees.map(e => e.color);
       const color = COLORS.find(c => !usedColors.includes(c)) || COLORS[db.employees.length % COLORS.length];
-      const emp = Object.assign({ id: uid('emp'), color }, data);
+      const emp = Object.assign({ id: uid('emp'), color, createdAt: Date.now() }, data);
       db.employees.push(emp);
       if (!state.selectedEmpId) state.selectedEmpId = emp.id;
       saveDB(); closeModal(); render();
+      pushEmployee(emp);
       toast(`${emp.name}님을 등록했습니다`);
     }
   }
@@ -1419,12 +2067,12 @@
     const key = recKey(empId, date);
     if (!inV) {
       delete db.records[key];
-      saveDB(); closeModal(); render();
+      saveDB(); deleteRecordCloud(empId, date); closeModal(); render();
       toast('기록을 삭제했습니다');
       return;
     }
     db.records[key] = { in: inV, out: outV || null, outings, memo };
-    saveDB(); closeModal(); render();
+    saveDB(); pushRecord(empId, date); closeModal(); render();
     const emp = empById(empId);
     toast(`${emp ? emp.name : ''}님 ${dateLabel(date)} 기록을 저장했습니다`);
   }
@@ -1510,8 +2158,9 @@
         return;
       }
     }
-    db.leaves.push({ id: uid('lv'), empId, type, startDate: start, endDate: end, memo, status: approve ? 'approved' : 'pending', createdAt: new Date().toISOString() });
-    saveDB(); closeModal(); render();
+    const lvNew = { id: uid('lv'), empId, type, startDate: start, endDate: end, memo, status: approve ? 'approved' : 'pending', createdAt: new Date().toISOString() };
+    db.leaves.push(lvNew);
+    saveDB(); pushLeave(lvNew); closeModal(); render();
     toast(`${emp.name}님 ${t.label} ${approve ? '등록(승인)' : '신청(대기)'} 완료`);
   }
 
@@ -1524,6 +2173,19 @@
         <button type="button" class="modal-close" data-action="modal-close" aria-label="닫기">${IC.x}</button>
       </div>
       <div class="modal-body">
+        <div class="settings-block">
+          <h4>매장 실시간 연동</h4>
+          ${sync.enabled ? `<div class="hint" style="margin-bottom:8px">${esc(sync.name || '내 매장')} · 매장 코드 <b>${esc(sync.code)}</b> · ${sync.status === 'live' ? '실시간 연결됨' : sync.status === 'error' ? '연결 끊김(자동 재연결 중)' : '연결 중…'}</div>
+          <div class="data-btns">
+            <button type="button" class="btn btn-sm btn-soft" data-action="store-panel">연동 관리 · 초대 링크</button>
+            <button type="button" class="btn btn-sm" data-action="copy-code">매장 코드 복사</button>
+          </div>` : `<div class="hint" style="margin-bottom:8px">매장 코드를 만들면 직원이 자기 폰에서 출근·외출·퇴근·휴가 신청을 찍고, 이 화면에 실시간으로 들어옵니다.</div>
+          <div class="data-btns">
+            <button type="button" class="btn btn-sm btn-primary" data-action="store-connect">매장 실시간 연동 켜기</button>
+            <button type="button" class="btn btn-sm" data-action="emp-entry">직원으로 입장</button>
+          </div>`}
+        </div>
+
         <div class="settings-block">
           <h4>사업장 정보 <span class="hint" style="font-weight:500">(명세서·출퇴근부 머리말)</span></h4>
           <div class="form-grid">
@@ -1547,7 +2209,7 @@
 
         <div class="settings-block">
           <h4>데이터 백업 · 복원</h4>
-          <div class="hint">모든 데이터는 이 기기의 브라우저 저장소(localStorage)에만 저장됩니다. JSON 파일로 백업해 두면 다른 기기에서 복원할 수 있습니다.</div>
+          <div class="hint">${sync.enabled ? '매장 실시간 연동 중에는 데이터가 매장 서버(Firebase)에 저장되고 직원 폰과 실시간으로 동기화됩니다. JSON 백업도 함께 받아 둘 수 있습니다.' : '모든 데이터는 이 기기의 브라우저 저장소(localStorage)에만 저장됩니다. JSON 파일로 백업해 두면 다른 기기에서 복원할 수 있습니다.'}</div>
           <div class="data-btns">
             <button type="button" class="btn btn-sm" data-action="backup-export">${IC.excel}JSON 백업 저장</button>
             <button type="button" class="btn btn-sm" data-action="backup-restore">JSON 백업 복원</button>
@@ -1556,7 +2218,7 @@
           </div>
         </div>
 
-        <div class="note">출퇴근부 v1.0 · 매장·사무실 인사관리. 서버 없이 이 기기에서만 동작하며, 어떤 기록도 외부로 전송되지 않습니다.</div>
+        <div class="note">${sync.enabled ? `출퇴근부 v1.1 · 매장 실시간 연동 중(매장 코드 ${esc(sync.code)}). 직원·출퇴근·휴가 기록이 매장 서버(Firebase)에 저장되어 직원 폰과 실시간으로 동기화됩니다.` : '출퇴근부 v1.1 · 매장·사무실 인사관리. 서버 없이 이 기기에서만 동작하며, 어떤 기록도 외부로 전송되지 않습니다.'}</div>
       </div>
       <div class="modal-foot">
         <button type="button" class="btn" data-action="modal-close">닫기</button>
@@ -1576,7 +2238,7 @@
       care: num('stCare', DEFAULT_RATES.care),
       employment: num('stEmployment', DEFAULT_RATES.employment)
     };
-    saveDB(); closeModal(); render();
+    saveDB(); pushSettings(); closeModal(); render();
     toast('설정을 저장했습니다');
   }
 
@@ -1819,7 +2481,7 @@
     if (rec && rec.in) { toast('이미 출근 기록이 있습니다'); return; }
     const t = hmNow(new Date());
     db.records[recKey(empId, today)] = { in: t, out: null, outings: [], memo: '' };
-    saveDB(); render();
+    saveDB(); pushRecord(empId, today); render();
     toast(`${emp.name}님 출근 ${t} 기록`);
   }
   function clockOut(empId) {
@@ -1830,7 +2492,7 @@
     const t = hmNow(new Date());
     (rec.outings || []).forEach(o => { if (o && o.out && !o.in) o.in = t; });
     rec.out = t;
-    saveDB(); render();
+    saveDB(); pushRecord(empId, today); render();
     toast(`${emp.name}님 퇴근 ${t} 기록`);
   }
   function clockAway(empId) {
@@ -1842,7 +2504,7 @@
     if (rec.outings.some(o => o && o.out && !o.in)) { toast('이미 외출 중입니다'); return; }
     const t = hmNow(new Date());
     rec.outings.push({ out: t, in: null });
-    saveDB(); render();
+    saveDB(); pushRecord(empId, today); render();
     toast(`${emp.name}님 외출 ${t} 기록`);
   }
   function clockBack(empId) {
@@ -1854,7 +2516,7 @@
     if (!open) { toast('복귀할 외출 기록이 없습니다'); return; }
     const t = hmNow(new Date());
     open.in = t;
-    saveDB(); render();
+    saveDB(); pushRecord(empId, today); render();
     toast(`${emp.name}님 복귀 ${t} 기록`);
   }
 
@@ -1996,6 +2658,10 @@
 
   /* ───────────────────────── 21. 렌더 ───────────────────────── */
   function render() {
+    if (isEmployeeMode()) { renderEmployee(); return; }
+    document.body.classList.remove('mode-employee');
+    const swBtn = document.getElementById('btnAdminSwitch');
+    if (swBtn) swBtn.style.display = 'none';
     const sel = selectedEmp();
     if (sel) state.selectedEmpId = sel.id;
     document.querySelectorAll('#navItems .nav-btn').forEach(b => b.classList.toggle('is-active', b.dataset.tab === state.tab));
@@ -2003,8 +2669,12 @@
     if (pt) pt.textContent = NAV_TITLES[state.tab] || '출퇴근부';
     const chip = document.getElementById('todayChip');
     if (chip) chip.textContent = dateLabel(todayStr());
+    const bn = document.getElementById('topBrandName');
+    if (bn) bn.textContent = '출퇴근부';
     const sub = document.getElementById('topCompanySub');
-    if (sub) sub.textContent = db.settings.companyName || '매장·사무실 인사관리';
+    if (sub) sub.textContent = sync.enabled ? (sync.name || db.settings.companyName || '매장·사무실 인사관리') : (db.settings.companyName || '매장·사무실 인사관리');
+    const foot = document.getElementById('sideFoot');
+    if (foot) foot.textContent = sync.enabled ? `매장 실시간 연동 중 · ${sync.code}` : '모든 기록은 이 기기에만 저장됩니다';
     const view = document.getElementById('view');
     let html = '';
     if (state.tab === 'home') html = viewHome();
@@ -2085,7 +2755,7 @@
       case 'pay-toggle': {
         const key = el.dataset.key;
         const o = db.settings.payrollOpts = db.settings.payrollOpts || { insurance: true, tax: true, unusedLeave: false };
-        if (key === 'insurance' || key === 'tax' || key === 'unusedLeave') { o[key] = !o[key]; saveDB(); render(); }
+        if (key === 'insurance' || key === 'tax' || key === 'unusedLeave') { o[key] = !o[key]; saveDB(); pushSettings(); render(); }
         break;
       }
       case 'pay-expand': state.expandedPay[id] = !state.expandedPay[id]; render(); break;
@@ -2102,7 +2772,7 @@
       case 'leave-save': saveLeaveForm(); break;
       case 'leave-status': {
         const l = db.leaves.find(x => x.id === id);
-        if (l) { l.status = el.dataset.val; saveDB(); render(); toast(l.status === 'approved' ? '승인했습니다' : '반려했습니다'); }
+        if (l) { l.status = el.dataset.val; saveDB(); pushLeave(l); render(); toast(l.status === 'approved' ? '승인했습니다' : '반려했습니다'); }
         break;
       }
       case 'leave-delete': {
@@ -2113,7 +2783,7 @@
           title: '휴가 기록 삭제',
           message: `${emp ? esc(emp.name) : ''}님의 <b>${esc(leaveTypeLabel(l.type))}</b> 기록(${dateLabel(l.startDate)}${l.startDate !== l.endDate ? ' ~ ' + dateLabel(l.endDate) : ''})을 삭제할까요? 연차 잔여일수가 되돌아갑니다.`,
           okText: '삭제', danger: true,
-          onOk: () => { db.leaves = db.leaves.filter(x => x.id !== id); saveDB(); render(); toast('삭제했습니다'); }
+          onOk: () => { db.leaves = db.leaves.filter(x => x.id !== id); saveDB(); deleteLeaveCloud(id); render(); toast('삭제했습니다'); }
         });
         break;
       }
@@ -2130,11 +2800,15 @@
           message: `<b>${esc(emp.name)}</b>님을 삭제할까요?<br><span style="color:var(--red)">이 직원의 출퇴근 기록과 휴가 기록도 함께 삭제됩니다.</span>`,
           okText: '삭제', danger: true,
           onOk: () => {
+            const cloudItems = [{ col: 'employees', id: id }];
+            Object.keys(db.records).forEach(k => { if (k.indexOf(id + '|') === 0) { const i = k.indexOf('|'); cloudItems.push({ col: 'records', id: k.slice(0, i) + '__' + k.slice(i + 1) }); } });
+            db.leaves.forEach(l => { if (l.empId === id) cloudItems.push({ col: 'leaves', id: l.id }); });
             db.employees = db.employees.filter(x => x.id !== id);
             Object.keys(db.records).forEach(k => { if (k.indexOf(id + '|') === 0) delete db.records[k]; });
             db.leaves = db.leaves.filter(l => l.empId !== id);
             if (state.selectedEmpId === id) state.selectedEmpId = null;
             saveDB(); render(); toast('직원을 삭제했습니다');
+            if (syncLive()) AttendanceCloud.removeMany(sync.code, cloudItems).catch(cloudFail);
           }
         });
         break;
@@ -2170,7 +2844,7 @@
           title: '출퇴근 기록 삭제',
           message: `${emp ? esc(emp.name) : ''}님의 <b>${dateLabel(d)}</b> 출퇴근 기록을 삭제할까요?`,
           okText: '삭제', danger: true,
-          onOk: () => { delete db.records[recKey(empId, d)]; saveDB(); render(); toast('기록을 삭제했습니다'); }
+          onOk: () => { delete db.records[recKey(empId, d)]; saveDB(); deleteRecordCloud(empId, d); render(); toast('기록을 삭제했습니다'); }
         });
         break;
       }
@@ -2184,16 +2858,53 @@
         toast('2026년 기본 요율로 되돌렸습니다');
         break;
       }
+      /* 매장 실시간 연동 */
+      case 'store-connect': openStoreModal(); break;
+      case 'store-panel': openStorePanel(); break;
+      case 'store-create': createStoreFlow(); break;
+      case 'store-disconnect': confirmDialog({ title: '매장 연동 끄기', message: '이 기기에서만 매장 실시간 연동을 끌까요?<br>매장 서버의 자료와 이 기기의 자료는 그대로 남습니다.', okText: '연동 끄기', danger: true, onOk: () => disconnectStore() }); break;
+      case 'store-pin-save': changeAdminPinFlow(); break;
+      case 'copy-code': copyText(sync.code).then(ok => toast(ok ? `매장 코드 ${sync.code}를 복사했습니다` : '복사가 막혔습니다. 코드를 길게 눌러 복사해 주세요')); break;
+      case 'copy-store-link': copyText(inviteLink()).then(ok => toast(ok ? '매장 입장 링크를 복사했습니다' : '복사가 막혔습니다')); break;
+      case 'invite-copy': { const e = empById(id); if (e) copyText(inviteLink(e.id)).then(ok => toast(ok ? `${e.name}님 초대 링크를 복사했습니다` : '복사가 막혔습니다')); break; }
+      case 'emp-entry': openEmpEntryModal(); break;
+      case 'join-go': joinStoreFlow(); break;
+      case 'emp-pick': { const e = empById(id); if (!e) break; sync.empId = e.id; empPinOk = false; saveSyncCfg(); render(); break; }
+      case 'emp-next': sync.empId = null; empPinOk = false; saveSyncCfg(); render(); break;
+      case 'emp-pin-ok': {
+        const el = document.getElementById('empPinInput');
+        const v = ((el && el.value) || '').trim();
+        const e = empById(sync.empId);
+        if (!e) break;
+        if (hashStr(v) === e.pinHash) { empPinOk = true; render(); } else { toast('PIN이 맞지 않습니다'); }
+        break;
+      }
+      case 'emp-leave-apply': openEmpLeaveModal(); break;
+      case 'emp-leave-save': saveEmpLeaveForm(); break;
+      case 'emp-leave-cancel': {
+        const l = db.leaves.find(x => x.id === id);
+        if (!l || l.empId !== sync.empId || l.status !== 'pending') break;
+        confirmDialog({
+          title: '휴가 신청 취소',
+          message: `${dateLabel(l.startDate)} <b>${esc(leaveTypeLabel(l.type))}</b> 신청을 취소할까요?`,
+          okText: '신청 취소', danger: true,
+          onOk: () => { db.leaves = db.leaves.filter(x => x.id !== id); saveDB(); deleteLeaveCloud(id); render(); toast('휴가 신청을 취소했습니다'); }
+        });
+        break;
+      }
+      case 'admin-switch': openAdminPinModal(); break;
+      case 'admin-pin-ok': verifyAdminPinFlow(); break;
+
       case 'backup-export': exportBackup(); break;
       case 'backup-restore': { const f = document.getElementById('restoreFile'); if (f) f.click(); break; }
       case 'demo-load': {
         const hasData = db.employees.length > 0 || Object.keys(db.records).length > 0 || db.leaves.length > 0;
-        if (!hasData) { loadDemoData(); saveDB(); initState(); closeModal(); render(); toast('샘플 직원 3명과 이번 달 기록을 불러왔습니다'); break; }
+        if (!hasData) { loadDemoData(); saveDB(); initState(); closeModal(); render(); pushAllToCloud(); toast('샘플 직원 3명과 이번 달 기록을 불러왔습니다'); break; }
         confirmDialog({
           title: '샘플 데이터 불러오기',
-          message: '지금 있는 직원·기록을 지우고 <b>샘플 직원 3명과 최근 기록</b>으로 바꿀까요?',
+          message: (sync.enabled ? '매장 연동 중입니다! ' : '') + '지금 있는 직원·기록을 지우고 <b>샘플 직원 3명과 최근 기록</b>으로 바꿀까요?' + (sync.enabled ? '<br>연결된 매장의 자료도 함께 바뀝니다.' : ''),
           okText: '샘플 불러오기', danger: true,
-          onOk: () => { loadDemoData(); saveDB(); initState(); closeModal(); render(); toast('샘플 직원 3명과 이번 달 기록을 불러왔습니다'); }
+          onOk: () => { loadDemoData(); saveDB(); initState(); closeModal(); render(); pushAllToCloud(); toast('샘플 직원 3명과 이번 달 기록을 불러왔습니다'); }
         });
         break;
       }
@@ -2202,7 +2913,7 @@
           title: '전체 초기화',
           message: '모든 직원·출퇴근 기록·휴가·설정을 삭제할까요?<br><b>되돌릴 수 없습니다.</b>',
           okText: '모두 삭제', danger: true,
-          onOk: () => { db = freshDB(); saveDB(); initState(); closeModal(); render(); toast('모든 데이터를 삭제했습니다'); }
+          onOk: () => { db = freshDB(); saveDB(); initState(); closeModal(); render(); pushAllToCloud(); toast('모든 데이터를 삭제했습니다'); }
         });
         break;
       default: break;
@@ -2239,6 +2950,7 @@
           onOk: () => {
             db = normalizeDB(obj);
             saveDB(); initState(); closeModal(); render();
+            pushAllToCloud();
             toast('백업을 복원했습니다');
           }
         });
@@ -2259,6 +2971,8 @@
   function init() {
     loadDB();
     initState();
+    applyUrlJoin();
+    if (!sync.enabled) restoreSyncCfg(loadSyncCfg());
     document.getElementById('navItems').addEventListener('click', e => {
       const b = e.target.closest('.nav-btn');
       if (b) switchTab(b.dataset.tab);
@@ -2280,8 +2994,9 @@
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => { }); });
     }
+    if (sync.enabled) bootSync();
     window.__attendance = {
-      get db() { return db; }, state, render, loadDemoData
+      get db() { return db; }, state, render, loadDemoData, sync, pushAllToCloud
     };
   }
 

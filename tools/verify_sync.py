@@ -252,6 +252,7 @@ async def main():
         check('B-390 직원화면: 상단바 겹침 없음', m2['overlap'] == 0, m2['overlap'])
         await B2.wait_for_timeout(500)
         await shot(B2, '11-employee-mobile-reopen.png', full=True)
+        await ctxB.close()   # 메모리 절약(다음 컨텍스트를 위해 모바일 컨텍스트 정리)
 
         print('\n=== 8. 매장 코드만으로 직원 입장(새 폰 C) ===')
         ctxC = await b.new_context(viewport={'width': 390, 'height': 844}, device_scale_factor=2, is_mobile=True, has_touch=True,
